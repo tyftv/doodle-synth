@@ -18,14 +18,6 @@ void DoodleSynthProcessor::prepareToPlay (double sampleRate, int samplesPerBlock
 {
     engine.prepare (sampleRate, samplesPerBlock);
     keyboardState.reset();
-    // rebuild the reverb tail at the new sample rate
-    float decay;
-    {
-        const juce::ScopedLock sl (stateLock);
-        auto v = juce::JSON::parse (stateJson);
-        decay = (float) (double) v["fx"]["reverb"].getProperty ("decay", 1.8);
-    }
-    engine.updateReverbIR (decay);
 }
 
 void DoodleSynthProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
@@ -62,7 +54,6 @@ void DoodleSynthProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce:
         else if (msg.isPitchWheel()) engine.setPitchBend ((msg.getPitchWheelValue() - 8192) / 8192.0f * 2.0f);
     }
     if (done < n) engine.render (L + done, R + done, n - done);
-    engine.postProcess (buffer, n);
 }
 
 void DoodleSynthProcessor::setStateJson (const juce::String& json)
@@ -74,7 +65,6 @@ void DoodleSynthProcessor::setStateJson (const juce::String& json)
         stateJson = json;
     }
     engine.setPending (ds::parseState (v));
-    engine.updateReverbIR ((float) (double) v["fx"]["reverb"].getProperty ("decay", 1.8));
 }
 
 juce::String DoodleSynthProcessor::getStateJson() const

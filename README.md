@@ -13,9 +13,19 @@ follow your DAW's tempo and song position.
 3. Move that folder into `C:\Program Files\Common Files\VST3`.
 4. In FL Studio: **Options → Manage plugins → Find installed plugins**, then add **Doodle Synth** from the plugin list.
 
+## Sound engine
+
+- Oscillators read band-limited tables with 4-point interpolation; wavetable changes crossfade instead of stepping
+- Every knob is smoothed; filter and gain changes ramp per sample (no zipper noise)
+- 12 or 24 dB filter; drive stage runs 4x oversampled
+- Feedback-delay-network reverb; delay can lock to the DAW tempo
+- No compressor on the output: Volume is a plain gain into a soft ceiling at 0 dBFS
+- Mono mode plays one voice at a time, so back-to-back notes never smear
+
 ## How it's built
 
 - `Source/Engine.h` — the sound engine (oscillators, wavetables, filter, envelopes, mods, FX)
+- `tools/audit/` — test program that measures every knob and the engine's sound quality
 - `Source/PluginProcessor.*` — the plugin shell: MIDI, host tempo, saving/loading
 - `Source/PluginEditor.*` — shows the faceplate (`ui/index.html`) in a WebView and passes events both ways
 - `ui/faceplate.html` — the faceplate page; run `python tools/make_ui.py ui/faceplate.html` after editing it

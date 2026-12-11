@@ -1,8 +1,15 @@
 // Doodle Synth — sound engine.
-// Mirrors the browser prototype: three drawn wavetable oscillators (16 frames each) with warp,
-// unison, a resonant filter with LFO/envelope, amp envelope, vibrato, three point-curve mods
-// that can be routed to almost any knob, and an FX chain (drive, phaser, flanger, chorus, delay, reverb).
+// Three drawn wavetable oscillators (16 frames each) with warp and unison, a resonant 12/24 dB
+// filter with LFO/envelope, amp envelope, vibrato, three point-curve mods that can be routed to
+// almost any knob, and an FX chain (drive, phaser, flanger, chorus, delay, reverb).
 // Tempo-synced things follow the host (DAW) tempo and song position.
+//
+// Quality notes:
+//  - oscillators read band-limited tables with 4-point interpolation; when a table changes
+//    (warp knobs, WT position, mods) the old and new tables are crossfaded, never switched
+//  - every continuous knob is smoothed, and filter coefficients / gains ramp per sample
+//  - the drive stage runs 4x oversampled; the reverb is a feedback-delay-network, not a noise burst
+//  - nothing compresses the output: Volume is a plain gain into a soft ceiling at 0 dBFS
 #pragma once
 
 #include <juce_audio_processors/juce_audio_processors.h>
@@ -23,6 +30,7 @@ constexpr int MIPS = 8;     // band-limited table levels (127, 64, 32 ... 1 harm
 constexpr int MAXV = 10;    // polyphony
 constexpr int MAXU = 7;     // unison voices per oscillator
 constexpr int CHUNK = 32;   // control-rate chunk in samples
+constexpr int XFADE = 128;  // samples to crossfade from one wavetable to the next
 constexpr float TAU = 6.28318530718f;
 
 inline float clampf (float v, float a, float b) { return v < a ? a : (v > b ? b : v); }
@@ -135,6 +143,13 @@ inline int paramIdForPath (const juce::var& path)
     return -1;
 }
 
+// Delay-time divisions in quarter notes (same list as the UI): 1/2 1/4D 1/4 1/8D 1/4T 1/8 1/8T 1/16 1/32
+inline float delayDivBeats (int i)
+{
+    static const float d[] = { 2, 1.5f, 1, 0.75f, 2.0f / 3, 0.5f, 1.0f / 3, 0.25f, 0.125f };
+    return d[juce::jlimit (0, 8, i)];
+}
+
 // Tempo divisions in quarter notes (same lists as the UI)
 inline float divBeats (int i)
 {
@@ -245,10 +260,11 @@ struct Params
     float ampA = 0.004f, ampD = 0.35f, ampS = 0.9f, ampR = 0.2f;
     int plShape = 0;
     int fType = 0; // 0 LP 1 BP 2 HP 3 notch
-    bool fEnv = false, fSync = true;
+    bool fEnv = false, fSync = true, f24 = false;
     int fShape = 0, fDiv = 4;
     float fEa = 0.005f, fEd = 0.35f, fEs = 0.25f, fEr = 0.25f, fEamt = 3;
     bool fxOn[5] {};
+    bool dlSync = false; int dlDiv = 5;
     bool mono = true;
     float glide = 0.05f;
     struct Mod { bool lfo = true; float curve[128] {}; float len = 0.6f; bool sync = true; int div = 2; float rate = 2; bool retrig = true; } mods[3];
@@ -329,6 +345,7 @@ inline std::unique_ptr<Params> parseState (const juce::var& S)
     P->fEnv = f["mode"].toString() == "env";
     P->fShape = shapeIndex (f["lshape"].toString());
     P->fSync = flag (f, "sync", true);
+    P->f24 = flag (f, "s24", false);
     P->fDiv = (int) num (f, "div", 4);
     P->fEa = num (f, "ea", 0.005f); P->fEd = num (f, "ed", 0.35f); P->fEs = num (f, "es", 0.25f); P->fEr = num (f, "er", 0.25f); P->fEamt = num (f, "eamt", 3);
 
@@ -340,6 +357,7 @@ inline std::unique_ptr<Params> parseState (const juce::var& S)
     P->v[FL_RATE] = num (fl, "rate", 0.2f); P->v[FL_DEPTH] = num (fl, "depth", 0.6f); P->v[FL_FB] = num (fl, "fb", 0.75f); P->v[FL_MIX] = num (fl, "mix", 0.5f);
     P->v[CH_RATE] = num (ch, "rate", 0.8f); P->v[CH_DEPTH] = num (ch, "depth", 0.5f); P->v[CH_MIX] = num (ch, "mix", 0.4f);
     P->v[DL_TIME] = num (dl, "time", 0.33f); P->v[DL_FB] = num (dl, "fb", 0.35f); P->v[DL_TONE] = num (dl, "tone", 0.55f); P->v[DL_MIX] = num (dl, "mix", 0.22f);
+    P->dlSync = flag (dl, "sync", false); P->dlDiv = (int) num (dl, "div", 5);
     P->v[RV_DECAY] = num (rv, "decay", 1.8f); P->v[RV_SIZE] = num (rv, "size", 0.2f); P->v[RV_TONE] = num (rv, "tone", 0.6f); P->v[RV_MIX] = num (rv, "mix", 0.14f);
 
     auto m = S["master"];
@@ -414,12 +432,16 @@ struct IFFT
     }
 };
 
-// One oscillator's current playable table (band-limited mip levels)
+
+//==============================================================================
+// One oscillator's playable tables. Two sets are kept (previous and current) so that when the
+// drawing, warp or wavetable position changes, the sound crossfades instead of jumping.
 struct OscTables
 {
-    float mip[MIPS][TL + 1] {};
+    float mip[2][MIPS][TL + 3] {};  // each row: [last sample][TL samples][first two samples] for 4-point reads
+    int cur = 0;
     bool valid = false;
-    // cache of what's currently built
+    float xf = 1.0f;                // 0 = previous table, 1 = current table
     float lastPos = -1, lastW[7] { -9, -9, -9, -9, -9, -9, -9 };
     const Params::Osc* lastBase = nullptr;
 };
@@ -432,30 +454,30 @@ inline int mipForFreq (float f, double sr)
     return juce::jlimit (0, MIPS - 1, L);
 }
 
+// 4-point (Catmull-Rom) read. t points at the row start, i0 in [0, TL), f in [0, 1)
+inline float readTable (const float* t, int i0, float f)
+{
+    const float ym1 = t[i0], y0 = t[i0 + 1], y1 = t[i0 + 2], y2 = t[i0 + 3];
+    const float c1 = 0.5f * (y1 - ym1), c2 = ym1 - 2.5f * y0 + 2.0f * y1 - 0.5f * y2, c3 = 0.5f * (y2 - ym1) + 1.5f * (y0 - y1);
+    return ((c3 * f + c2) * f + c1) * f + y0;
+}
+
 //==============================================================================
+// Zero-delay state-variable filter; coefficients are passed in per sample so they can ramp.
 struct SVF
 {
     float ic1 = 0, ic2 = 0;
-    float g = 0, k = 1, a1 = 0, a2 = 0, a3 = 0;
-    int type = 0;
-    void set (float fc, float Q, int t, double sr)
+    inline float tick (float v0, float g, float k, float a1, int type)
     {
-        fc = clampf (fc, 20, (float) sr * 0.45f);
-        g = std::tan (juce::MathConstants<float>::pi * fc / (float) sr);
-        k = 1.0f / std::max (0.3f, Q);
-        a1 = 1 / (1 + g * (g + k)); a2 = g * a1; a3 = g * a2;
-        type = t;
-    }
-    float process (float v0)
-    {
-        float v3 = v0 - ic2, v1 = a1 * ic1 + a2 * v3, v2 = ic2 + a2 * ic1 + a3 * v3;
+        const float a2 = g * a1, a3 = g * a2;
+        const float v3 = v0 - ic2, v1 = a1 * ic1 + a2 * v3, v2 = ic2 + a2 * ic1 + a3 * v3;
         ic1 = 2 * v1 - ic1; ic2 = 2 * v2 - ic2;
         switch (type)
         {
-            case 1: return v1 * k;        // bandpass (normalised peak)
+            case 1: return v1 * k;           // bandpass (peak gain 1)
             case 2: return v0 - k * v1 - v2; // highpass
             case 3: return v0 - k * v1;      // notch
-            default: return v2;            // lowpass
+            default: return v2;              // lowpass
         }
     }
     void reset() { ic1 = ic2 = 0; }
@@ -463,34 +485,35 @@ struct SVF
 
 struct Voice
 {
-    bool active = false, released = false;
+    bool active = false, released = false, fresh = true;
     int note = 0;
     float vel = 1;
     uint64_t age = 0;
     float logF = 0, logFTarget = 0;     // pitch in semitones (note number)
-    // amp envelope
-    float env = 0; int envStage = 0;    // 0 attack, 1 decay/sustain, 2 release
-    // filter envelope
-    float fenv = 0; int fenvStage = 0;
+    float env = 0; int envStage = 0;    // amp envelope: 0 attack, 1 decay/sustain, 2 release, 3 fast release
+    float fenv = 0; int fenvStage = 0;  // filter envelope
     float flfoPh = 0;
     float ph[3][MAXU] {};
-    SVF filt[2];
+    float lev[3] {};                    // per-oscillator level, ramped
+    float g = 0, k = 1;                 // filter coefficients, ramped
+    SVF filt[2][2];                     // [stage][channel]
 };
 
 //==============================================================================
 struct DelayLine
 {
     std::vector<float> buf; int w = 0;
-    void init (int size) { buf.assign ((size_t) size, 0.0f); w = 0; }
-    void push (float x) { buf[(size_t) w] = x; w = (w + 1) % (int) buf.size(); }
+    void init (int size) { buf.assign ((size_t) std::max (8, size), 0.0f); w = 0; }
+    void push (float x) { buf[(size_t) w] = x; if (++w >= (int) buf.size()) w = 0; }
     float read (float delaySamples) const
     {
-        int sz = (int) buf.size();
+        const int sz = (int) buf.size();
         float rp = (float) w - 1 - delaySamples;
         while (rp < 0) rp += (float) sz;
-        int i0 = (int) rp;
-        float f = rp - i0;
-        return buf[(size_t) (i0 % sz)] * (1 - f) + buf[(size_t) ((i0 + 1) % sz)] * f;
+        const int i0 = (int) rp;
+        const float f = rp - (float) i0;
+        const int a = i0 >= sz ? i0 - sz : i0, b = a + 1 >= sz ? 0 : a + 1;
+        return buf[(size_t) a] * (1 - f) + buf[(size_t) b] * f;
     }
     void clear() { std::fill (buf.begin(), buf.end(), 0.0f); }
 };
@@ -515,31 +538,130 @@ struct OnePoleLP
 };
 
 //==============================================================================
+// Reverb: 8-line feedback delay network with input diffusion, per-line damping and a little
+// delay modulation so the tail stays smooth. Decay is the time to fall 60 dB and can change live.
+struct Reverb
+{
+    static constexpr int NL = 8;
+    struct Diffuser
+    {
+        DelayLine d; float len = 1, g = 0.62f;
+        float tick (float x) { const float del = d.read (len); const float in = x + g * del; d.push (in); return del - g * in; }
+    };
+    DelayLine line[NL]; float len[NL] {}, gain[NL] {};
+    OnePoleLP damp[NL];
+    Diffuser dif[2][3];
+    float lowCut[2] {}, lowCutA = 0, ph1 = 0, ph2 = 0, modDepth = 0;
+    double sr = 48000;
+
+    void prepare (double rate)
+    {
+        sr = rate;
+        static const float ms[NL] = { 31.7f, 37.1f, 43.3f, 47.9f, 55.1f, 61.3f, 68.9f, 77.3f };
+        static const float difMs[2][3] = { { 4.77f, 3.59f, 12.73f }, { 5.11f, 3.89f, 11.87f } };
+        modDepth = 0.0006f * (float) sr;
+        for (int i = 0; i < NL; ++i)
+        {
+            len[i] = std::floor (ms[i] * 0.001f * (float) sr);
+            line[i].init ((int) len[i] + (int) modDepth + 16);
+            damp[i].z = 0;
+        }
+        for (int c = 0; c < 2; ++c)
+            for (int j = 0; j < 3; ++j)
+            {
+                dif[c][j].len = std::floor (difMs[c][j] * 0.001f * (float) sr);
+                dif[c][j].d.init ((int) dif[c][j].len + 8);
+            }
+        lowCutA = std::exp (-TAU * 70.0f / (float) sr);
+        lowCut[0] = lowCut[1] = 0;
+    }
+    void clear()
+    {
+        for (auto& l : line) l.clear();
+        for (auto& d : damp) d.z = 0;
+        for (auto& c : dif) for (auto& d : c) d.d.clear();
+        lowCut[0] = lowCut[1] = 0;
+    }
+    void set (float rt60, float dampHz)
+    {
+        for (int i = 0; i < NL; ++i)
+        {
+            gain[i] = std::pow (10.0f, -3.0f * len[i] / ((float) sr * std::max (0.05f, rt60)));
+            damp[i].set (dampHz, sr);
+        }
+    }
+    void tick (float inL, float inR, float& outL, float& outR)
+    {
+        lowCut[0] = inL * (1 - lowCutA) + lowCut[0] * lowCutA; inL -= lowCut[0];
+        lowCut[1] = inR * (1 - lowCutA) + lowCut[1] * lowCutA; inR -= lowCut[1];
+        for (auto& d : dif[0]) inL = d.tick (inL);
+        for (auto& d : dif[1]) inR = d.tick (inR);
+        ph1 += 0.37f / (float) sr; if (ph1 >= 1) ph1 -= 1;
+        ph2 += 0.53f / (float) sr; if (ph2 >= 1) ph2 -= 1;
+        float d[NL], sum = 0;
+        for (int i = 0; i < NL; ++i)
+        {
+            float l = len[i];
+            if (i == 2) l += modDepth * (0.5f + 0.5f * std::sin (TAU * ph1));
+            if (i == 5) l += modDepth * (0.5f + 0.5f * std::sin (TAU * ph2));
+            d[i] = damp[i].process (line[i].read (l)) * gain[i];
+            sum += d[i];
+        }
+        sum *= 2.0f / NL;
+        for (int i = 0; i < NL; ++i) line[i].push (((i & 1) ? inR : inL) * 0.5f + d[i] - sum);
+        outL = d[0] - d[2] + d[4] - d[6];
+        outR = d[1] - d[3] + d[5] - d[7];
+    }
+};
+
+// Linear below -2 dBFS, then bends smoothly into a ceiling at 0 dBFS.
+inline float softCeiling (float x)
+{
+    const float T = 0.8f, a = std::abs (x);
+    if (a <= T) return x;
+    const float y = T + (1 - T) * std::tanh ((a - T) / (1 - T));
+    return x < 0 ? -y : y;
+}
+
+//==============================================================================
 class Engine
 {
 public:
-    Engine() : ifft (TL) { cur = std::make_unique<Params>(); specBuf.resize ((size_t) TL); }
+    Engine() : ifft (TL), fft256 (N)
+    {
+        cur = std::make_unique<Params>();
+        specBuf.resize ((size_t) TL);
+        anaBuf.resize ((size_t) N);
+        for (int id = 0; id < NP; ++id) specs[id] = specOf (id);
+        oversampler = std::make_unique<juce::dsp::Oversampling<float>> (2, 2, juce::dsp::Oversampling<float>::filterHalfBandPolyphaseIIR, false);
+    }
 
-    void prepare (double sampleRate, int maxBlock)
+    void prepare (double sampleRate, int /*maxBlock*/)
     {
         sr = sampleRate;
-        for (auto& v : voices) { v = Voice(); }
+        for (auto& v : voices) v = Voice();
+        held.clear(); held.reserve (128);
         for (int c = 0; c < 2; ++c)
         {
-            phFb[c].init ((int) (sr * 0.05) + 4);
-            flDel[c].init ((int) (sr * 0.05) + 4);
-            dlDel[c].init ((int) (sr * 2.0) + 4);
-            rvPre[c].init ((int) (sr * 0.2) + 4);
+            phFb[c].init ((int) (sr * 0.05) + 8);
+            flDel[c].init ((int) (sr * 0.05) + 8);
+            dlDel[c].init ((int) (sr * 2.6) + 8);
+            rvPre[c].init ((int) (sr * 0.2) + 8);
             for (auto& b : phAp[c]) b.reset();
+            dlLp[c].z = 0; rvTone[c].z = 0;
+            dcX[c] = dcY[c] = 0; drvU[c] = 0; drvF[c] = 0.6931472f;
         }
-        chDel.init ((int) (sr * 0.06) + 4);
-        juce::dsp::ProcessSpec spec { sr, (juce::uint32) maxBlock, 2 };
-        reverb.prepare (spec);
-        reverb.reset();
-        comp.prepare (spec);
-        comp.setThreshold (-8.0f); comp.setRatio (12.0f); comp.setAttack (3.0f); comp.setRelease (200.0f);
-        wet.setSize (2, maxBlock);
-        lastIRDecay = -1;
+        chDel.init ((int) (sr * 0.06) + 8);
+        reverb.prepare (sr);
+        oversampler->initProcessing ((size_t) CHUNK);
+        oversampler->reset();
+        dcR = 1.0f - TAU * 8.0f / (float) sr;
+        smoothCoef = 1.0f - std::exp (-1.0f / (0.012f * (float) sr / CHUNK));
+        delaySmooth = 1.0f - std::exp (-1.0f / (0.08f * (float) sr));
+        delayCur = -1; volCur = -1; snap = true;
+        dlWasOn = rvWasOn = false;
+        for (auto& t : tabs) { t.lastBase = nullptr; t.valid = false; t.xf = 1; }
+        retarget();
         scopeW = 0;
     }
 
@@ -556,39 +678,24 @@ public:
         retired.reset();
     }
 
-    // Reverb tail is rebuilt off the audio thread when its decay changes.
-    void updateReverbIR (float decay)
-    {
-        if (std::abs (decay - lastIRDecay) < 0.01f) return;
-        lastIRDecay = decay;
-        double rate = sr > 0 ? sr : 44100.0;
-        int len = std::max (64, (int) (rate * decay));
-        juce::AudioBuffer<float> ir (2, len);
-        juce::Random rnd;
-        for (int c = 0; c < 2; ++c)
-        {
-            auto* d = ir.getWritePointer (c);
-            for (int i = 0; i < len; ++i) d[i] = (rnd.nextFloat() * 2 - 1) * std::pow (1.0f - (float) i / len, 3.2f);
-        }
-        reverb.loadImpulseResponse (std::move (ir), rate, juce::dsp::Convolution::Stereo::yes, juce::dsp::Convolution::Trim::no, juce::dsp::Convolution::Normalise::yes);
-    }
-
     void noteOn (int note, float vel)
     {
         const auto& P = *cur;
         held.erase (std::remove (held.begin(), held.end(), note), held.end());
-        held.push_back (note);
+        if (held.size() < 120) held.push_back (note);
         if (P.mono)
         {
             Voice* mv = nullptr;
             for (auto& v : voices) if (v.active && ! v.released) { mv = &v; break; }
-            if (mv) { mv->note = note; mv->logFTarget = (float) note; return; } // legato glide
-            startVoice (note, vel, true);
+            if (mv) { mv->note = note; mv->logFTarget = (float) note; return; } // overlapping notes glide
+            // one voice at a time: cut any tail that is still ringing so notes never smear together
+            for (auto& v : voices) if (v.active) release (v, true);
+            startVoice (note, vel);
         }
         else
         {
             for (auto& v : voices) if (v.active && ! v.released && v.note == note) release (v, true);
-            startVoice (note, vel, false);
+            startVoice (note, vel);
         }
     }
 
@@ -629,50 +736,10 @@ public:
         swapIn();
         for (int off = 0; off < n; off += CHUNK)
         {
-            int len = std::min (CHUNK, n - off);
+            const int len = std::min (CHUNK, n - off);
             control (len);
             renderChunk (L + off, R + off, len);
             hostPpq += len / sr * hostBpm / 60.0;
-        }
-    }
-
-    // After render(): reverb + compressor over the whole block
-    void postProcess (juce::AudioBuffer<float>& buffer, int n)
-    {
-        juce::dsp::AudioBlock<float> block (buffer.getArrayOfWritePointers(), 2, (size_t) n);
-        if (cur->fxOn[4] || reverbTail > 0)
-        {
-            for (int c = 0; c < 2; ++c) wet.copyFrom (c, 0, buffer, c, 0, n);
-            // pre-delay
-            float pre = eff[RV_SIZE] * 0.12f * (float) sr;
-            for (int c = 0; c < 2; ++c)
-            {
-                auto* w = wet.getWritePointer (c);
-                for (int i = 0; i < n; ++i) { rvPre[c].push (w[i]); w[i] = rvPre[c].read (pre); }
-            }
-            juce::dsp::AudioBlock<float> wb (wet.getArrayOfWritePointers(), 2, (size_t) n);
-            juce::dsp::ProcessContextReplacing<float> ctx (wb);
-            reverb.process (ctx);
-            rvTone[0].set (700 * std::pow (2.0f, eff[RV_TONE] * 5), sr);
-            rvTone[1].a = rvTone[0].a;
-            float g = cur->fxOn[4] ? eff[RV_MIX] * 1.3f : 0.0f;
-            for (int c = 0; c < 2; ++c)
-            {
-                auto* w = wet.getReadPointer (c);
-                auto* o = buffer.getWritePointer (c);
-                for (int i = 0; i < n; ++i) o[i] += rvTone[c].process (w[i]) * g;
-            }
-            reverbTail = cur->fxOn[4] ? (int) (sr * 10) : std::max (0, reverbTail - n);
-        }
-        // master volume then the safety compressor
-        float vol = eff[M_VOL] * eff[M_VOL] * 1.6f;
-        buffer.applyGain (0, n, vol);
-        juce::dsp::ProcessContextReplacing<float> ctx (block);
-        comp.process (ctx);
-        for (int c = 0; c < 2; ++c)
-        {
-            auto* o = buffer.getWritePointer (c);
-            for (int i = 0; i < n; ++i) o[i] = clampf (o[i], -1.0f, 1.0f);
         }
     }
 
@@ -688,30 +755,39 @@ private:
     double sr = 44100;
     std::unique_ptr<Params> cur, pending, retired;
     juce::SpinLock pendingLock;
-    IFFT ifft;
-    std::vector<std::complex<float>> specBuf;
+    IFFT ifft, fft256;
+    std::vector<std::complex<float>> specBuf, anaBuf;
+    Spec specs[NP];
     OscTables tabs[3];
     Voice voices[MAXV];
     uint64_t ageCounter = 0;
     std::vector<int> held;
-    float eff[NP] {};
+    float tgtP[NP] {}, smP[NP] {}, eff[NP] {};
+    float smoothCoef = 0.2f;
+    bool snap = true;
     float bend = 0;
     double hostBpm = 120, hostPpq = 0;
     bool hostPlaying = false;
     float modT[3] {}, modPh[3] {};
     float vibPh = 0;
-    int tableCounter = 0;
+    // drive
+    std::unique_ptr<juce::dsp::Oversampling<float>> oversampler;
+    float dcX[2] {}, dcY[2] {}, dcR = 0.999f;
+    float drvU[2] {}, drvF[2] { 0.6931472f, 0.6931472f };
     // fx state
     DelayLine phFb[2], flDel[2], dlDel[2], rvPre[2], chDel;
     Biquad phAp[2][8];
     float phLfo = 0, flLfo = 0, chLfo1 = 0, chLfo2 = 0;
-    float phLast[2] {}, flLast[2] {};
     OnePoleLP dlLp[2], rvTone[2];
-    juce::dsp::Convolution reverb;
-    juce::dsp::Compressor<float> comp;
-    juce::AudioBuffer<float> wet;
-    float lastIRDecay = -1;
-    int reverbTail = 0;
+    Reverb reverb;
+    float delayCur = -1, delaySmooth = 0.001f, volCur = -1;
+    bool dlWasOn = false, rvWasOn = false;
+
+    // knob positions (0..1) the smoother heads for
+    void retarget()
+    {
+        for (int id = 0; id < NP; ++id) tgtP[id] = toP (specs[id], cur->v[id]);
+    }
 
     void swapIn()
     {
@@ -720,11 +796,12 @@ private:
         {
             retired = std::move (cur);
             cur = std::move (pending);
-            for (auto& t : tabs) t.lastBase = nullptr; // force table rebuild
+            for (auto& t : tabs) t.lastBase = nullptr; // drawings may have changed
+            retarget();
         }
     }
 
-    void startVoice (int note, float vel, bool mono)
+    void startVoice (int note, float vel)
     {
         Voice* v = nullptr;
         for (auto& x : voices) if (! x.active) { v = &x; break; }
@@ -734,12 +811,9 @@ private:
             for (auto& x : voices) if (x.age < oldest->age) oldest = &x;
             v = oldest;
         }
-        juce::ignoreUnused (mono);
         *v = Voice();
         v->active = true; v->note = note; v->vel = vel; v->age = ++ageCounter;
         v->logF = v->logFTarget = (float) note;
-        for (int i = 0; i < 3; ++i)
-            for (int u = 0; u < MAXU; ++u) v->ph[i][u] = 0;
         // retrigger mods on a fresh note
         for (int i = 0; i < 3; ++i) { modT[i] = 0; if (cur->mods[i].retrig) modPh[i] = 0; }
     }
@@ -747,7 +821,7 @@ private:
     void release (Voice& v, bool fast)
     {
         v.released = true;
-        v.envStage = fast ? 3 : 2;
+        if (fast) v.envStage = 3; else if (v.envStage != 3) v.envStage = 2;
         v.fenvStage = 2;
     }
 
@@ -781,36 +855,35 @@ private:
             modPos[i] = x;
             modVal[i] = m.curve[i0] + (m.curve[i1] - m.curve[i0]) * (p - fi);
         }
-        // effective parameters
-        std::copy (P.v, P.v + NP, eff);
-        if (! P.routes.empty())
+
+        // knob smoothing (stepped knobs such as semitones jump), then mods on top
+        const float c = snap ? 1.0f : std::min (1.0f, smoothCoef * (float) len / CHUNK);
+        snap = false;
+        float acc[NP];
+        for (int id = 0; id < NP; ++id)
         {
-            float acc[NP]; bool touched[NP] {};
-            for (auto& r : P.routes)
-            {
-                if (! touched[r.id]) { acc[r.id] = toP (specOf (r.id), P.v[r.id]); touched[r.id] = true; }
-                acc[r.id] += r.depth * modVal[r.src];
-            }
-            for (int id = 0; id < NP; ++id) if (touched[id]) eff[id] = fromP (specOf (id), acc[id]);
+            if (specs[id].step > 0) smP[id] = tgtP[id]; else smP[id] += (tgtP[id] - smP[id]) * c;
+            acc[id] = smP[id];
         }
-        // wavetables (every 256 samples, or immediately if stale)
-        if (++tableCounter >= 256 / CHUNK || tabs[0].lastBase == nullptr || tabs[1].lastBase == nullptr || tabs[2].lastBase == nullptr)
-        {
-            tableCounter = 0;
-            for (int i = 0; i < 3; ++i) updateTable (i);
-        }
+        for (auto& r : P.routes) acc[r.id] += r.depth * modVal[r.src];
+        for (int id = 0; id < NP; ++id) eff[id] = fromP (specs[id], acc[id]);
+
+        for (int i = 0; i < 3; ++i) updateTable (i);
         vibPh = std::fmod (vibPh + dt * eff[PL_RATE], 1.0f);
     }
 
+    // Rebuild oscillator i's tables if its drawing, warp or position moved. Waits for the
+    // previous crossfade to finish, so changes arrive as a chain of short fades.
     void updateTable (int i)
     {
         const auto& Po = cur->osc[i];
         auto& T = tabs[i];
+        if (T.xf < 1.0f) return;
         const float* e = eff + i * O_COUNT;
         float w7[7] = { e[O_SQUIG], e[O_FOLD], e[O_BEND], e[O_LEFT], e[O_RIGHT], e[O_DRIVE], e[O_CRUSH] };
         float pos = clampf (e[O_POS], 0, 1);
-        bool same = T.lastBase == &Po && std::abs (pos - T.lastPos) < 1e-4f;
-        for (int k = 0; k < 7 && same; ++k) same = std::abs (w7[k] - T.lastW[k]) < 1e-4f;
+        bool same = T.lastBase == &Po && std::abs (pos - T.lastPos) < 2e-4f;
+        for (int k = 0; k < 7 && same; ++k) same = std::abs (w7[k] - T.lastW[k]) < 2e-4f;
         if (same) return;
         T.lastBase = &Po; T.lastPos = pos;
         std::copy (w7, w7 + 7, T.lastW);
@@ -825,25 +898,19 @@ private:
             Warp w { w7[0] * t, w7[1] * t, w7[2] * t, w7[3] * t, w7[4] * t, w7[5] * t, w7[6] * t };
             return w;
         };
-        float fa[N], fb[N], t[N];
+        float fa[N], fb[N];
         applyWarp (Po.base[(size_t) a].data(), warpFor (a), fa);
         if (b != a && fr > 1e-4f) applyWarp (Po.base[(size_t) b].data(), warpFor (b), fb);
         else std::copy (fa, fa + N, fb);
         float pk = 1e-6f;
-        for (int n = 0; n < N; ++n) { t[n] = fa[n] * (1 - fr) + fb[n] * fr; pk = std::max (pk, std::abs (t[n])); }
-        for (int n = 0; n < N; ++n) t[n] /= pk;
+        for (int n = 0; n < N; ++n) { fa[n] = fa[n] * (1 - fr) + fb[n] * fr; pk = std::max (pk, std::abs (fa[n])); }
 
         // harmonics of the 256-sample cycle
-        static float cosT[N], sinT[N];
-        static bool init = false;
-        if (! init) { for (int n = 0; n < N; ++n) { cosT[n] = std::cos (TAU * n / N); sinT[n] = std::sin (TAU * n / N); } init = true; }
-        float ak[NH + 1] {}, bk[NH + 1] {};
-        for (int k = 1; k <= NH; ++k)
-        {
-            float sa = 0, sb = 0;
-            for (int n = 0; n < N; ++n) { int j = (k * n) % N; sa += t[n] * cosT[j]; sb += t[n] * sinT[j]; }
-            ak[k] = 2 * sa / N; bk[k] = 2 * sb / N;
-        }
+        auto& ana = anaBuf;
+        for (int n = 0; n < N; ++n) ana[(size_t) n] = std::complex<float> (fa[n] / pk, 0.0f);
+        fft256.run (ana.data());   // un-scaled inverse transform of a real signal = conjugate of its spectrum
+
+        const int next = 1 - T.cur;
         auto& spec = specBuf;
         float scale = 1;
         for (int L = 0; L < MIPS; ++L)
@@ -852,7 +919,7 @@ private:
             std::fill (spec.begin(), spec.end(), std::complex<float> (0, 0));
             for (int k = 1; k <= maxH; ++k)
             {
-                std::complex<float> X (ak[k] * 0.5f, -bk[k] * 0.5f);
+                const std::complex<float> X = std::conj (ana[(size_t) k]) * (1.0f / N);
                 spec[(size_t) k] = X;
                 spec[(size_t) (TL - k)] = std::conj (X);
             }
@@ -863,9 +930,12 @@ private:
                 for (int n = 0; n < TL; ++n) m = std::max (m, std::abs (spec[(size_t) n].real()));
                 scale = 1.0f / m;
             }
-            for (int n = 0; n < TL; ++n) T.mip[L][n] = spec[(size_t) n].real() * scale;
-            T.mip[L][TL] = T.mip[L][0];
+            float* row = T.mip[next][L];
+            for (int n = 0; n < TL; ++n) row[n + 1] = spec[(size_t) n].real() * scale;
+            row[0] = row[TL]; row[TL + 1] = row[1]; row[TL + 2] = row[2];
         }
+        T.cur = next;
+        T.xf = T.valid ? 0.0f : 1.0f;
         T.valid = true;
     }
 
@@ -875,47 +945,58 @@ private:
         float mixL[CHUNK] {}, mixR[CHUNK] {};
         const float vibCents = eff[PL_AMT] * lfoShape (P.plShape, vibPh);
         const float lfoHz = P.fSync ? (float) (hostBpm / 60.0 / divBeats (P.fDiv)) : eff[F_RATE];
-        const float dt = (float) (len / sr);
+        const float dt = (float) (len / sr), invLen = 1.0f / (float) len;
+        const float xfStep = 1.0f / XFADE;
+        const bool resonant = P.fType == 0 || P.fType == 2;
+        const float kStage2 = resonant ? 1.41421f : 0.0f;
 
         for (auto& v : voices)
         {
             if (! v.active) continue;
             // glide
-            float gl = std::max (0.004f, P.glide);
+            const float gl = std::max (0.004f, P.glide);
             v.logF += (v.logFTarget - v.logF) * std::min (1.0f, dt / (gl / 3.0f));
-            // filter cutoff for this chunk
+            // filter target for the end of this chunk
             v.flfoPh = std::fmod (v.flfoPh + dt * lfoHz, 1.0f);
-            float oct = P.fEnv ? v.fenv * P.fEamt : lfoShape (P.fShape, v.flfoPh) * eff[F_LAMT];
-            float fc = eff[F_CUTOFF] * std::pow (2.0f, oct);
-            float Q = (P.fType == 0 || P.fType == 2) ? std::pow (10.0f, eff[F_RES] * 24 / 20) : 0.5f + eff[F_RES] * 14;
-            for (auto& f : v.filt) f.set (fc, Q, P.fType, sr);
+            const float oct = P.fEnv ? v.fenv * P.fEamt : lfoShape (P.fShape, v.flfoPh) * eff[F_LAMT];
+            const float fc = clampf (eff[F_CUTOFF] * std::pow (2.0f, oct), 20.0f, (float) sr * 0.45f);
+            const float Q = resonant ? std::pow (10.0f, eff[F_RES] * 24 / 20) : 0.5f + eff[F_RES] * 14;
+            const float gT = std::tan (juce::MathConstants<float>::pi * fc / (float) sr), kT = 1.0f / std::max (0.3f, Q);
 
             // per-oscillator unison setup
-            struct U { float inc, gl, gr; const float* tab; };
+            struct U { float inc, gl, gr; const float* a; const float* b; };
             U us[3][MAXU]; int nu[3] {};
+            float levT[3] {}, xf0[3] { 1, 1, 1 };
+            bool fading[3] {};
             for (int i = 0; i < 3; ++i)
             {
                 const auto& Po = P.osc[i];
                 if (! Po.on || ! tabs[i].valid) continue;
                 const float* e = eff + i * O_COUNT;
-                int n = Po.uni;
-                float g = e[O_LEVEL] / std::sqrt ((float) n);
+                const int n = Po.uni;
+                levT[i] = e[O_LEVEL] / std::sqrt ((float) n);
+                xf0[i] = tabs[i].xf; fading[i] = xf0[i] < 1.0f;
                 for (int u = 0; u < n; ++u)
                 {
-                    float off = n > 1 ? (float) u / (n - 1) * 2 - 1 : 0;
-                    float cents = e[O_SEMI] * 100 + e[O_FINE] + off * e[O_SPREAD] * 60 + vibCents + bend * 100;
-                    float f = 440.0f * std::pow (2.0f, (v.logF + eff[M_TRANS] - 69) / 12.0f + cents / 1200.0f);
-                    float pan = off * 0.8f;
-                    float gl2 = n > 1 ? std::cos ((pan + 1) * juce::MathConstants<float>::pi / 4) * 1.41421f : 1.0f;
-                    float gr2 = n > 1 ? std::sin ((pan + 1) * juce::MathConstants<float>::pi / 4) * 1.41421f : 1.0f;
-                    us[i][u] = { f / (float) sr, g * gl2, g * gr2, tabs[i].mip[mipForFreq (f, sr)] };
+                    const float off = n > 1 ? (float) u / (n - 1) * 2 - 1 : 0;
+                    const float cents = e[O_SEMI] * 100 + e[O_FINE] + off * e[O_SPREAD] * 60 + vibCents + bend * 100;
+                    const float f = 440.0f * std::pow (2.0f, (v.logF + eff[M_TRANS] - 69) / 12.0f + cents / 1200.0f);
+                    const float pan = off * 0.8f;
+                    const float pl = n > 1 ? std::cos ((pan + 1) * juce::MathConstants<float>::pi / 4) * 1.41421f : 1.0f;
+                    const float pr = n > 1 ? std::sin ((pan + 1) * juce::MathConstants<float>::pi / 4) * 1.41421f : 1.0f;
+                    const int m = mipForFreq (f, sr);
+                    us[i][u] = { std::min (0.49f, f / (float) sr), pl, pr, tabs[i].mip[1 - tabs[i].cur][m], tabs[i].mip[tabs[i].cur][m] };
                 }
                 nu[i] = n;
             }
+            if (v.fresh) { v.fresh = false; v.g = gT; v.k = kT; for (int i = 0; i < 3; ++i) v.lev[i] = levT[i]; }
+            const float dg = (gT - v.g) * invLen, dk = (kT - v.k) * invLen;
+            float dlev[3];
+            for (int i = 0; i < 3; ++i) dlev[i] = (levT[i] - v.lev[i]) * invLen;
 
             const float aStep = 1.0f / std::max (1.0f, P.ampA * (float) sr);
             const float dCoef = 1 - std::exp (-1.0f / std::max (1.0f, P.ampD / 3 * (float) sr));
-            const float rCoef = 1 - std::exp (-1.0f / std::max (1.0f, (v.envStage == 3 ? 0.015f : P.ampR) / 4 * (float) sr));
+            const float rCoef = 1 - std::exp (-1.0f / std::max (1.0f, (v.envStage == 3 ? 0.012f : P.ampR) / 4 * (float) sr));
             const float faStep = 1.0f / std::max (1.0f, P.fEa * (float) sr);
             const float fdCoef = 1 - std::exp (-1.0f / std::max (1.0f, P.fEd / 3 * (float) sr));
             const float frCoef = 1 - std::exp (-1.0f / std::max (1.0f, P.fEr / 3 * (float) sr));
@@ -932,36 +1013,87 @@ private:
 
                 float sl = 0, sR = 0;
                 for (int i = 0; i < 3; ++i)
+                {
+                    v.lev[i] += dlev[i];
+                    if (nu[i] == 0) continue;
+                    const float xf = fading[i] ? std::min (1.0f, xf0[i] + xfStep * (float) (s + 1)) : 1.0f;
+                    float aL = 0, aR = 0;
                     for (int u = 0; u < nu[i]; ++u)
                     {
-                        auto& U0 = us[i][u];
+                        const auto& U0 = us[i][u];
                         float& ph = v.ph[i][u];
-                        float p = ph * TL;
-                        int i0 = (int) p;
-                        float fr = p - i0;
-                        float x = U0.tab[i0] + (U0.tab[i0 + 1] - U0.tab[i0]) * fr;
-                        sl += x * U0.gl; sR += x * U0.gr;
+                        const float p = ph * TL;
+                        const int i0 = std::min (TL - 1, (int) p);
+                        const float fr = p - (float) i0;
+                        float x = readTable (U0.b, i0, fr);
+                        if (xf < 1.0f) { const float xa = readTable (U0.a, i0, fr); x = xa + (x - xa) * xf; }
+                        aL += x * U0.gl; aR += x * U0.gr;
                         ph += U0.inc;
                         if (ph >= 1) ph -= 1;
                     }
-                float outL = v.filt[0].process (sl) * v.env;
-                float outR = v.filt[1].process (sR) * v.env;
-                mixL[s] += outL; mixR[s] += outR;
+                    sl += aL * v.lev[i]; sR += aR * v.lev[i];
+                }
+                // filter, coefficients gliding to this chunk's target
+                v.g += dg; v.k += dk;
+                const float a1 = 1.0f / (1.0f + v.g * (v.g + v.k));
+                sl = v.filt[0][0].tick (sl, v.g, v.k, a1, P.fType);
+                sR = v.filt[0][1].tick (sR, v.g, v.k, a1, P.fType);
+                if (P.f24)
+                {
+                    const float k2 = resonant ? kStage2 : v.k, a1b = 1.0f / (1.0f + v.g * (v.g + k2));
+                    sl = v.filt[1][0].tick (sl, v.g, k2, a1b, P.fType);
+                    sR = v.filt[1][1].tick (sR, v.g, k2, a1b, P.fType);
+                }
+                mixL[s] += sl * v.env; mixR[s] += sR * v.env;
             }
-            if (v.released && v.env < 1e-4f) { v.active = false; v.filt[0].reset(); v.filt[1].reset(); }
+            if (v.released && v.env < 1e-4f) v.active = false;
+        }
+        // advance the table crossfades
+        for (auto& t : tabs) if (t.xf < 1.0f) t.xf = std::min (1.0f, t.xf + xfStep * (float) len);
+
+        // ---- master drive, 4x oversampled so the distortion doesn't alias ----
+        {
+            const float k = 0.5f + eff[M_DRIVE] * 14, norm = 0.9f / (1 + eff[M_DRIVE] * 0.5f) / std::tanh (k);
+            float* chans[2] = { mixL, mixR };
+            juce::dsp::AudioBlock<float> block (chans, 2, (size_t) len);
+            auto up = oversampler->processSamplesUp (block);
+            // tanh through its antiderivative (ln cosh): averages the curve between samples, which
+            // removes most of what oversampling alone leaves behind
+            for (size_t c = 0; c < 2; ++c)
+            {
+                auto* d = up.getChannelPointer (c);
+                float u1 = drvU[c], F1 = drvF[c];
+                for (size_t n = 0; n < up.getNumSamples(); ++n)
+                {
+                    const float u = k * 0.4f * d[n], au = std::abs (u);
+                    const float F = au + std::log1p (std::exp (-2.0f * au));
+                    const float du = u - u1;
+                    d[n] = (std::abs (du) > 1e-3f ? (F - F1) / du : std::tanh (0.5f * (u + u1))) * norm;
+                    u1 = u; F1 = F;
+                }
+                drvU[c] = u1; drvF[c] = F1;
+            }
+            oversampler->processSamplesDown (block);
+            for (int c = 0; c < 2; ++c)
+            {
+                float* d = chans[c];
+                for (int s = 0; s < len; ++s) { const float y = d[s] - dcX[c] + dcR * dcY[c]; dcX[c] = d[s]; dcY[c] = y; d[s] = y; }
+            }
+            for (int s = 0; s < len; ++s) { scope[scopeW] = 0.5f * (mixL[s] + mixR[s]); scopeW = (scopeW + 1) & 2047; }
         }
 
-        // ---- master drive (same curve as the browser version) ----
-        const float k = 0.5f + eff[M_DRIVE] * 14, tk = std::tanh (k), post = 0.9f / (1 + eff[M_DRIVE] * 0.5f);
+        fxChunk (mixL, mixR, len);
+
+        // ---- output: plain volume into a soft ceiling ----
+        const float volT = eff[M_VOL] * eff[M_VOL] * 1.6f;
+        if (volCur < 0) volCur = volT;
+        const float dv = (volT - volCur) * invLen;
         for (int s = 0; s < len; ++s)
         {
-            mixL[s] = std::tanh (k * clampf (mixL[s] * 0.4f, -1, 1)) / tk * post;
-            mixR[s] = std::tanh (k * clampf (mixR[s] * 0.4f, -1, 1)) / tk * post;
-            scope[scopeW] = 0.5f * (mixL[s] + mixR[s]);
-            scopeW = (scopeW + 1) & 2047;
+            volCur += dv;
+            L[s] = softCeiling (mixL[s] * volCur);
+            R[s] = softCeiling (mixR[s] * volCur);
         }
-        fxChunk (mixL, mixR, len);
-        for (int s = 0; s < len; ++s) { L[s] = mixL[s]; R[s] = mixR[s]; }
     }
 
     void fxChunk (float* L, float* R, int len)
@@ -984,8 +1116,7 @@ private:
             for (int c = 0; c < 2; ++c)
                 for (int s = 0; s < len; ++s)
                 {
-                    float in = io[c][s] + phFb[c].read (dly) * fb;
-                    float y = in;
+                    float y = io[c][s] + phFb[c].read (dly) * fb;
                     for (auto& ap : phAp[c]) y = ap.process (y);
                     phFb[c].push (y);
                     io[c][s] = io[c][s] * dry + y * wt * 0.75f;
@@ -1028,20 +1159,40 @@ private:
                 R[s] = R[s] * dry + wr * wt;
             }
         }
-        // Delay with filtered feedback
+        // Delay with filtered feedback; time follows the host tempo when synced and glides when changed
         if (P.fxOn[3])
         {
-            float d = eff[DL_TIME] * (float) sr, fb = eff[DL_FB];
+            if (! dlWasOn) { for (auto& d : dlDel) d.clear(); delayCur = -1; }
+            const float secs = P.dlSync ? (float) (60.0 / hostBpm) * delayDivBeats (P.dlDiv) : eff[DL_TIME];
+            const float target = clampf (secs * (float) sr, 8.0f, (float) dlDel[0].buf.size() - 8.0f), fb = eff[DL_FB];
+            if (delayCur < 0) delayCur = target;
             for (auto& lp : dlLp) lp.set (600 * std::pow (2.0f, eff[DL_TONE] * 5), sr);
-            float* io[2] = { L, R };
-            for (int c = 0; c < 2; ++c)
-                for (int s = 0; s < len; ++s)
-                {
-                    float y = dlLp[c].process (dlDel[c].read (d));
-                    dlDel[c].push (io[c][s] + y * fb);
-                    io[c][s] += y * eff[DL_MIX];
-                }
+            for (int s = 0; s < len; ++s)
+            {
+                delayCur += (target - delayCur) * delaySmooth;
+                const float yl = dlLp[0].process (dlDel[0].read (delayCur)), yr = dlLp[1].process (dlDel[1].read (delayCur));
+                dlDel[0].push (L[s] + yl * fb); dlDel[1].push (R[s] + yr * fb);
+                L[s] += yl * eff[DL_MIX]; R[s] += yr * eff[DL_MIX];
+            }
         }
+        dlWasOn = P.fxOn[3];
+        // Reverb
+        if (P.fxOn[4])
+        {
+            if (! rvWasOn) { reverb.clear(); for (auto& d : rvPre) d.clear(); }
+            reverb.set (eff[RV_DECAY], 1200.0f * std::pow (2.0f, eff[RV_TONE] * 3.8f));
+            for (auto& lp : rvTone) lp.set (500 * std::pow (2.0f, eff[RV_TONE] * 5.4f), sr);
+            // Mix: gentle over the first half (old patches keep their balance), fully drenched at the top
+            const float m = eff[RV_MIX], pre = eff[RV_SIZE] * 0.12f * (float) sr, g = 0.325f * m + 0.675f * m * m * m;
+            for (int s = 0; s < len; ++s)
+            {
+                rvPre[0].push (L[s]); rvPre[1].push (R[s]);
+                float wl, wr;
+                reverb.tick (rvPre[0].read (pre), rvPre[1].read (pre), wl, wr);
+                L[s] += rvTone[0].process (wl) * g; R[s] += rvTone[1].process (wr) * g;
+            }
+        }
+        rvWasOn = P.fxOn[4];
     }
 };
 } // namespace ds
